@@ -190,6 +190,11 @@ static void print_usage(const char *name) {
         "\n"
         "Required:\n"
         "  -f FREQ       Center frequency in Hz (e.g. 392.640e6 or 392640000)\n"
+        "                Additional comma-separated frequencies for multichannel,\n"
+        "                valid only with -T. To disable autoscan, add -1 as last value.\n"
+        "\n"
+        "                Note: only the first value in the list is used to tune\n"
+        "                the center frequency of the receiver.\n"
         "\n"
         "Optional:\n"
         "  -g GAIN       Tuner gain in dB (default: auto)\n"
@@ -221,6 +226,7 @@ static void print_usage(const char *name) {
         "  tetra-rtlsdr -S 380e6:400e6 -g 48          # scan for TETRA channels\n"
         "  tetra-rtlsdr -f 394.811e6 -g 48 -a > /dev/null  # spectrum display\n"
         "  tetra-rtlsdr -f 394.811e6 -g 48 | tetra-rx -r -s /dev/stdin  # decode\n"
+        "  tetra-rtlsdr -f 394.811e6,395e6,-1 -g 48 -T <tetra-rx> # multichannel, scan disabled\n"
         "\n"
         "Credits: telive/osmo-tetra-sq5bpf-2 by SQ5BPF (sq5bpf@lipkowski.org)\n"
         "         https://github.com/sq5bpf/telive\n",
@@ -245,7 +251,9 @@ static void list_devices(void) {
 /* ---- main ---- */
 
 int main(int argc, char *argv[]) {
-    uint32_t freq         = 0;
+    uint32_t freqs[CHMGR_MAX_CHANNELS] = {0};
+    int freqs_cnt = 0;
+    uint8_t freqs_end_flag = 0;
     uint32_t sample_rate  = DEFAULT_SAMPLE_RATE;
     uint32_t channel_rate = DEFAULT_CHANNEL_RATE;
     double   gain_db      = 0.0;   /* 0 = auto */
@@ -267,7 +275,20 @@ int main(int argc, char *argv[]) {
     int opt;
     while ((opt = getopt(argc, argv, "f:g:p:d:r:o:i:n:w:S:D:T:Aaslh")) != -1) {
         switch (opt) {
-        case 'f': freq         = (uint32_t)strtod(optarg, NULL); break;
+        case 'f': {
+            char *tk;
+            tk = strtok(optarg, ",");
+            while (tk && freqs_cnt <= CHMGR_MAX_CHANNELS) {
+                double v = strtod(tk, NULL);
+                if (v == -1) {
+                    freqs_end_flag = 1;
+                    break;
+                }
+                freqs[freqs_cnt++] = v;
+                tk = strtok(NULL, ",");
+            };
+            break;
+        }
         case 'g': gain_db      = strtod(optarg, NULL);           break;
         case 'p': ppm          = atoi(optarg);                   break;
         case 'd': device_idx   = atoi(optarg);                   break;
@@ -303,7 +324,7 @@ int main(int argc, char *argv[]) {
         return 0;
     }
 
-    if (!iq_file && !scan_start && freq == 0) {
+    if (!iq_file && !scan_start && freqs[0] == 0) {
         fprintf(stderr, "Error: frequency not specified (-f FREQ)\n\n");
         print_usage(argv[0]);
         return 1;
@@ -332,8 +353,8 @@ int main(int argc, char *argv[]) {
 
     if (web_port > 0 || ascii_mode) {
         /* Spectrum center = RTL-SDR center freq (target - offset) */
-        double spec_center = iq_file ? (double)freq
-                                     : (double)(freq - (uint32_t)freq_offset);
+        double spec_center = iq_file ? (double)freqs[0]
+                                     : (double)(freqs[0] - (uint32_t)freq_offset);
         spectrum = spectrum_create(spec_center, (double)sample_rate);
         if (!spectrum)
             fprintf(stderr, "[main] Warning: failed to create spectrum.\n");
@@ -470,8 +491,8 @@ int main(int argc, char *argv[]) {
 
     /* -f is the TETRA target frequency.
      * RTL-SDR tunes below by freq_offset to avoid the DC spike. */
-    uint32_t target_freq = freq;
-    uint32_t rtl_center  = freq - (uint32_t)freq_offset;
+    uint32_t target_freq = freqs[0];
+    uint32_t rtl_center  = freqs[0] - (uint32_t)freq_offset;
 
     /* gain_tenths: librtlsdr uses 0.1 dB units; 0 = auto */
     int gain_tenths = (gain_db == 0.0) ? 0 : (int)(gain_db * 10.0 + 0.5);
@@ -570,6 +591,7 @@ int main(int argc, char *argv[]) {
     channel_mgr_t *chmgr = NULL;
 
     if (tetra_rx) {
+        int f_i;
         /* Verify tetra-rx binary exists */
         if (access(tetra_rx, X_OK) != 0) {
             fprintf(stderr, "[multi] tetra-rx not found or not executable: %s\n",
@@ -602,6 +624,9 @@ int main(int argc, char *argv[]) {
 
         /* Start user's frequency immediately — no waiting for scan */
         channel_mgr_add(chmgr, target_freq);
+        for (f_i = 1; f_i < freqs_cnt; f_i++) {
+            channel_mgr_add(chmgr, freqs[f_i]);
+        }
 
         /* Attach spectrum to ch0 so waterfall is live from the start */
         if (spectrum)
@@ -610,7 +635,8 @@ int main(int argc, char *argv[]) {
         /* Kick off non-blocking background scan.
          * Runs incrementally inside channel_mgr_process(),
          * 1500ms dwell per 25 kHz step. */
-        channel_mgr_start_scan(chmgr, 1500);
+        if (!freqs_end_flag)
+            channel_mgr_start_scan(chmgr, 1500);
 
         /* Tell web server and ASCII display about channel manager */
         if (web)
@@ -619,9 +645,10 @@ int main(int argc, char *argv[]) {
             ascii_display_set_channel_mgr(adisp, chmgr);
 
         fprintf(stderr, "\n[main] Multi-channel mode: %.3f MHz active, "
-                "scanning in background\n"
+                "scanning in background: %s\n"
                 "[main] RTL-SDR center: %.6f MHz\n\n",
-                target_freq / 1e6, rtl_center / 1e6);
+                target_freq / 1e6, (freqs_end_flag ? "disabled":"enabled"),
+                rtl_center / 1e6);
     } else {
         fprintf(stderr, "[main] Demodulating TETRA at %.6f MHz → stdout\n"
                 "[main] RTL-SDR center: %.6f MHz (offset: %.0f Hz)\n\n",
